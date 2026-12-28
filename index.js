@@ -33,6 +33,7 @@ app.get('/', (req, res) => {
 
 app.use("/api/auth", authRoutes)
 app.use("/api/books", bookRoutes)
-app.listen(port, () => {
+// Optional bind address supports isolated local integration tests.
+app.listen(port, process.env.HOST || undefined, () => {
     console.log(`Server is running on port ${port}`);
 })
