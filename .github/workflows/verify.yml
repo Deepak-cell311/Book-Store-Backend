@@ -1,0 +1,48 @@
+name: Verify Book Store API
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: book-api-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    # Pinned official Node 24 Debian 12 image, matching the tested binary.
+    container: node:24.24.0-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install exact dependencies without lifecycle scripts
+        run: |
+          set -euo pipefail
+          node --version
+          npm install --global pnpm@11.25.0 --ignore-scripts --no-audit --no-fund
+          pnpm --version
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Run authentication regression tests
+        run: node --test
+      - name: Download and verify the disposable MongoDB 7.0.24 binary
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "$RUNNER_TEMP/book-mongo.XXXXXX")"
+          trap 'rm -f "$dest/mongo.tgz"' EXIT
+          curl --fail --silent --show-error --location --retry 2 \
+            https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-debian12-7.0.24.tgz \
+            --output "$dest/mongo.tgz"
+          printf '%s  %s\n' b798422c3c22b7fe9b2a8d1a8cc99a7c88fc88479ef8891da935a010f20cec18 "$dest/mongo.tgz" | sha256sum --check -
+          tar -xzf "$dest/mongo.tgz" -C "$dest" --strip-components=2 --wildcards '*/bin/mongod'
+          "$dest/mongod" --version
+          printf 'MONGOD_BINARY=%s\n' "$dest/mongod" >> "$GITHUB_ENV"
+      - name: Run real MongoDB and HTTP lifecycle integration tests
+        run: node --test integration/mongo.integration.mjs
+      - name: Check production dependency advisories
+        run: pnpm audit --prod
