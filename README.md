@@ -47,15 +47,15 @@ Environment variable names (use your own authorized local values; never commit s
 | CLOUDINARY_CLOUD_NAME | Test Cloudinary cloud name |
 | CLOUDINARY_API_KEY | Authorized test Cloudinary API key |
 | CLOUDINARY_API_SECRET | Authorized test Cloudinary secret |
-| API_URL | Existing scheduled GET target; use a loopback test endpoint locally |
 
-The current application starts listening before the database connection succeeds. The root HTTP route is not a database readiness check. Confirm the database-connected log before testing authenticated features. For production-style local start use `pnpm start`; the development command uses Node's native watch mode and does not need nodemon.
+The API binds its HTTP port only after the initial MongoDB connection succeeds, with a 10-second server-selection timeout. Missing or unreachable database configuration causes a nonzero startup exit instead of advertising readiness. `GET /healthz` reports 200 when the database driver is connected and 503 when unavailable; `/` remains a legacy smoke route. Configure the host health check to `/healthz` only after the candidate is deployed and tested. Protected API routes return a generic 503 while the driver reports unavailable. The old 14-minute scheduled outbound GET and `API_URL` setting are no longer used; do not use requests merely to prevent free hosting from sleeping. For production-style local start use `pnpm start`; the development command uses Node's native watch mode and does not need nodemon.
 
 ## Routes
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| GET | / | Server startup smoke |
+| GET | / | Legacy server smoke (not a database readiness test) |
+| GET | /healthz | Database driver readiness, HTTP 200 or 503, no-store |
 | POST | /api/auth/register | Synthetic account registration |
 | POST | /api/auth/login | Password authentication |
 | GET | /api/books | Authenticated list with pagination |
@@ -86,10 +86,13 @@ $env:MONGOD_BINARY = "<absolute-path-to-mongod.exe>"
 pnpm test:integration
 ```
 
-The integration suite automatically creates a new loopback-only MongoDB process, fresh temporary database, fictitious test users, and a local subprocess running the actual API entry point. It does not read or modify an existing server, access Cloudinary, or reuse production credentials. It fails if MongoDB is missing; it does not silently mark the database integration passed.
+The integration suite automatically creates a new loopback-only MongoDB process, fresh temporary database, fictitious test users, and a local subprocess running the actual API entry point. It tests readiness, outage and recovery, startup failure, and SIGTERM shutdown as well as authenticated storage. It does not read or modify an existing server, access Cloudinary, or reuse production credentials. It fails if MongoDB is missing; it does not silently mark the database integration passed.
+
+The proposed [CI workflow](.github/workflows/verify.yml) runs the regression suite, actual disposable MongoDB integration, and production dependency audit on pull requests and main pushes; it does not deploy. See [readiness and CI evidence](docs/readiness-and-ci.md) for the verified local commands and what is still pending in GitHub CI.
 
 ## Current review scope and limitations
 
+- [Readiness, recovery and proposed CI](docs/readiness-and-ci.md)
 - [Mongoose 9 dependency migration and actual test evidence](docs/mongoose9-security-migration.md)
 - [Historical dependency security review](docs/dependency-security-review.md)
 

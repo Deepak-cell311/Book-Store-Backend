@@ -73,12 +73,12 @@ test('Mongoose 9 migration against fresh real MongoDB and actual HTTP entry poin
     api = start(process.execPath, ['index.js'], {
       ...process.env, MONGODB_URI: uri, PORT: String(appPort), HOST: '127.0.0.1',
       JWT_SECRET: 'synthetic-test-only-' + randomUUID(),
-      API_URL: 'https://127.0.0.1:1',
       CLOUDINARY_CLOUD_NAME: 'synthetic-placeholder',
       CLOUDINARY_API_KEY: 'synthetic-placeholder',
       CLOUDINARY_API_SECRET: 'synthetic-placeholder'
     })
     await waitFor(api, 'Database Connected Successfully')
+    await waitFor(api, 'Server is running on port')
     const base = 'http://127.0.0.1:' + appPort
 
     const request = async (path, method = 'GET', token, body) => {
@@ -94,9 +94,13 @@ test('Mongoose 9 migration against fresh real MongoDB and actual HTTP entry poin
     const password = 'fictional-test-password'
     let firstToken, firstId, otherToken, otherId, storedBookId
 
-    await t.test('actual server root 200 and missing token 401', async () => {
+    await t.test('actual server root 200, database readiness no-store, and missing token 401', async () => {
       assert.deepEqual(await request('/'), {status:200,data:'Server is running successfully'})
       assert.equal((await request('/api/books')).status,401)
+      const ready = await fetch(base + '/healthz', { signal: AbortSignal.timeout(5000) })
+      assert.equal(ready.status, 200)
+      assert.equal(ready.headers.get('cache-control'), 'no-store')
+      assert.deepEqual(await ready.json(), { status: 'ready', database: true })
     })
     await t.test('register two accounts, persist bcrypt hashes, return no passwords, reject duplicates', async () => {
       for (const name of ['reader-one','reader-two']) {
@@ -165,11 +169,69 @@ test('Mongoose 9 migration against fresh real MongoDB and actual HTTP entry poin
       await User.deleteOne({_id:firstId})
       assert.equal((await request('/api/books','GET',firstToken)).status,401)
     })
+    await t.test('database loss becomes unavailable and guarded routes fail promptly', async () => {
+      await mongoose.disconnect()
+      await stop(mongo)
+      // Connection state changes after the driver detects the loss; health does not
+      // make a separate DB round trip or promise instantaneous failure detection.
+      let health
+      for (let i = 0; i < 125; i++) {
+        health = await request('/healthz')
+        if (health.status === 503) break
+        await pause(200)
+      }
+      assert.deepEqual(health, {status:503,data:{status:'unavailable',database:false}})
+      assert.deepEqual(await request('/api/books','GET',otherToken), {status:503,data:{message:'Database unavailable'}})
+    })
+    await t.test('database recovery restores readiness and preserves the other account', async () => {
+      mongo = start(binary, ['--bind_ip','127.0.0.1','--port',String(mongoPort),'--dbpath',dbpath,'--quiet','--nounixsocket','--setParameter','diagnosticDataCollectionEnabled=false'])
+      await waitFor(mongo,'Waiting for connections')
+      let health
+      for (let i = 0; i < 125; i++) {
+        health = await request('/healthz')
+        if (health.status === 200) break
+        await pause(200)
+      }
+      assert.deepEqual(health,{status:200,data:{status:'ready',database:true}})
+      const own=await request('/api/books/user','GET',otherToken)
+      assert.equal(own.status,200)
+      assert.equal(own.data.books.length,1)
+      assert.equal(own.data.books[0].title,'Other fictional book')
+    })
+    await t.test('SIGTERM shuts down the real HTTP listener and driver', async () => {
+      const exited = once(api.child, 'exit')
+      api.child.kill('SIGTERM')
+      const [code, signal] = await exited
+      assert.equal(code, 0, api.output())
+      assert.equal(signal, null)
+      await assert.rejects(fetch(base + '/healthz', { signal: AbortSignal.timeout(2000) }))
+    })
   } finally {
     await stop(api)
     await mongoose.disconnect()
     await stop(mongo)
     // Only remove the temporary directory created by this test, never a caller DB.
     await rm(dbpath,{recursive:true,force:true})
+  }
+})
+
+
+test('missing or unavailable database exits nonzero before binding HTTP', { timeout: 25000 }, async () => {
+  for (const kind of ['missing', 'unavailable']) {
+    const appPort=await freePort()
+    const unusedDbPort=await freePort()
+    const uri=kind==='missing' ? '' : 'mongodb://127.0.0.1:'+unusedDbPort+'/book_unavailable?serverSelectionTimeoutMS=1000'
+    const api=start(process.execPath,['index.js'],{...process.env,MONGODB_URI:uri,PORT:String(appPort),HOST:'127.0.0.1',JWT_SECRET:'synthetic-test-only-'+randomUUID(),CLOUDINARY_CLOUD_NAME:'synthetic-placeholder',CLOUDINARY_API_KEY:'synthetic-placeholder',CLOUDINARY_API_SECRET:'synthetic-placeholder'})
+    try {
+      const exited=once(api.child,'exit')
+      await pause(300)
+      await assert.rejects(fetch('http://127.0.0.1:'+appPort+'/healthz',{signal:AbortSignal.timeout(2000)}))
+      const [code,signal]=await exited
+      assert.equal(code,1,api.output())
+      assert.equal(signal,null)
+      assert.match(api.output(),/Database startup failed/)
+      assert.doesNotMatch(api.output(),/Server is running on port/)
+      if (uri) assert.ok(!api.output().includes(uri),'Database URI must not be logged')
+    } finally { await stop(api) }
   }
 })
